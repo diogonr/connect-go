@@ -1,0 +1,162 @@
+name: Release the Connect Go generator with edition 2026
+
+# Republish each upstream release of protoc-gen-connect-go, rebuilt to accept
+# protobuf edition 2026. The change is made by .github/fork/apply.sh.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connect-go-generator
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'diogonr/connect-go' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          upstream=$(gh api repos/connectrpc/connect-go/releases/latest --jq .tag_name)
+          [[ $upstream =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # A fork fix can ship against the same upstream release. New versions start at 1.
+          read -r version revision < .github/fork/revision
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $revision =~ ^[1-9][0-9]*$ ]]
+          if [[ $version != "$upstream" ]]; then revision=1; fi
+          tag="$upstream-stickler.$revision"
+          git fetch --no-tags https://github.com/connectrpc/connect-go.git "refs/tags/$upstream"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          state=$(bash .github/fork/release-state.sh "$tag" "$sha")
+          if [[ $state == published ]]; then
+            echo "$tag is already published."
+            exit 0
+          fi
+          echo "Building $tag from $sha"
+          printf 'tag=%s\nupstream=%s\nsha=%s\n' "$tag" "$upstream" "$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      UPSTREAM: ${{ needs.discover.outputs.upstream }}
+      UPSTREAM_SHA: ${{ needs.discover.outputs.sha }}
+      TAG: ${{ needs.discover.outputs.tag }}
+    outputs:
+      tree: ${{ steps.change.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: connectrpc/connect-go
+          ref: ${{ needs.discover.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # The version upstream's own release workflow builds with.
+          go-version: 1.27.x
+          cache: false
+      - name: Apply the change to the upstream release
+        id: change
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = "$UPSTREAM_SHA"
+          bash .github/fork/apply.sh candidate
+          git -C candidate add --all
+          tree=$(git -C candidate write-tree)
+          mkdir -p "$RUNNER_TEMP/patch"
+          git -C candidate diff --cached --binary "$UPSTREAM_SHA" > "$RUNNER_TEMP/patch/candidate.patch"
+          git -C candidate diff --cached --stat "$UPSTREAM_SHA"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - name: Test the generator
+        run: |
+          cd candidate
+          go test ./cmd/protoc-gen-connect-go/...
+          test "$(go run ./cmd/protoc-gen-connect-go --version)" = "${UPSTREAM#v}"
+      - name: Generate from an edition 2026 file and compile the result
+        run: bash .github/fork/smoke.sh candidate
+      - name: Build the release assets
+        run: bash .github/fork/build.sh candidate "$TAG" "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: patch
+          path: ${{ runner.temp }}/patch/candidate.patch
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [discover, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      UPSTREAM: ${{ needs.discover.outputs.upstream }}
+      UPSTREAM_SHA: ${{ needs.discover.outputs.sha }}
+      TREE: ${{ needs.build.outputs.tree }}
+      TAG: ${{ needs.discover.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/in
+      - name: Publish the tree that was tested
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # No upstream code runs here: rebuild the tree from the patch and compare.
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          state=$(bash .github/fork/release-state.sh "$TAG" "$UPSTREAM_SHA")
+          if [[ $state == published ]]; then exit 0; fi
+          git fetch --no-tags https://github.com/connectrpc/connect-go.git "$UPSTREAM_SHA"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/index"
+          git read-tree "$UPSTREAM_SHA"
+          git apply --cached --binary "$RUNNER_TEMP/in/patch/candidate.patch"
+          test "$(git write-tree)" = "$TREE"
+          unset GIT_INDEX_FILE
+          dist="$RUNNER_TEMP/in/assets"
+          for os_arch in Darwin-arm64 Darwin-x86_64 Linux-aarch64 Linux-x86_64; do
+            test -s "$dist/protoc-gen-connect-go-$TAG-$os_arch.tar.gz"
+          done
+          test -s "$dist/protoc-gen-connect-go-$TAG-checksums.txt"
+          (cd "$dist" && sha256sum --check --strict "protoc-gen-connect-go-$TAG-checksums.txt")
+          # The tagged commit is the upstream release plus the change. It is on no branch.
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{tree}")" = "$TREE"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            commit=$(git commit-tree "$TREE" -p "$UPSTREAM_SHA" \
+              -m "chore: build $UPSTREAM with protobuf edition 2026 support")
+            git push origin "$commit:refs/tags/$TAG"
+          fi
+          gh release create "$TAG" --verify-tag --title "protoc-gen-connect-go $TAG" \
+            --notes "Connect's Go generator [$UPSTREAM](https://github.com/connectrpc/connect-go/releases/tag/$UPSTREAM) at $UPSTREAM_SHA, rebuilt to accept protobuf edition 2026. The change is in .github/fork/apply.sh. Assets are named like upstream's." \
+            "$dist"/protoc-gen-connect-go-"$TAG"-*
